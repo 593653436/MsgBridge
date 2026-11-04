@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+build/
+build2/
+dist/
+dist2/
+payload.zip
+*.spec
+_*.png
+*.log
+*.jsonl

@@ -118,10 +118,12 @@ def do_install(progress, status, done):
                     progress(10 + int(60 * i / total))
         progress(72)
 
-        for f in ('app.ico', 'foxmail.ico'):
-            src = _res(f)
-            if os.path.isfile(src):
-                shutil.copy2(src, os.path.join(APP, f))
+        src_ico = _res('app.ico')
+        if os.path.isfile(src_ico):
+            # app.ico 是安装器自带的那枚；再复制一份叫 foxmail.ico，
+            # 因为 tray.py 按这个名字找托盘图标
+            for name in ('app.ico', 'foxmail.ico'):
+                shutil.copy2(src_ico, os.path.join(APP, name))
 
         status('注册文件关联…')
         old = read_default(winreg.HKEY_CURRENT_USER, DOTMSG_KEY)

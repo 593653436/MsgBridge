@@ -22,9 +22,6 @@ SOFTWARE.
 
 ---
 
-Note on bundled assets:
-
-app.ico / foxmail.ico are extracted from Foxmail (Tencent) and are the
-trademark of their respective owner. They are included only so that .msg
-files keep a recognizable mail icon in Windows Explorer, and are NOT covered
-by the MIT grant above. Replace them with your own icon when redistributing.
+The icon (app.ico) is drawn for this project and is covered by the MIT
+license above. If you build with a third-party icon (see build.ps1
+-FoxmailIcon), that icon is NOT covered by this license.

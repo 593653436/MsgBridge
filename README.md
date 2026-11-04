@@ -82,6 +82,7 @@ pyinstaller setup_ui.py --name MsgBridgeSetup --windowed --onefile --icon app.ic
 | `tray.py` | 托盘图标与右键菜单 |
 | `setup_ui.py` | 带进度条的安装/卸载界面 |
 | `extract_icon.py` | 从 exe 里导出多尺寸 `.ico`（构建期工具） |
+| `make_icon.py` | 绘制本项目图标并导出多尺寸 `app.ico` |
 
 日志：`%LOCALAPPDATA%\MsgBridge\log.jsonl`（每次调用一行）、`watch.jsonl`（监听器）。
 
@@ -91,4 +92,6 @@ pyinstaller setup_ui.py --name MsgBridgeSetup --windowed --onefile --icon app.ic
 
 第三方依赖：`extract-msg`（MIT）、`olefile`（BSD-2-Clause）、`RTFDE`（LGPL-3.0）、`compressed-rtf`（MIT）、`Pillow`（MIT-CMU）。
 
-`app.ico` 取自 Foxmail，是**腾讯的商标资产**，仅为让 `.msg` 文件在资源管理器里看起来还是邮件，**不在 MIT 授权范围内**。fork 使用时请自行替换成自己的图标。
+`app.ico` 是本项目自绘的图标（深蓝圆角方块 + 白色信封 + 折角），随 MIT 一并授权，可自由修改替换。
+
+如果你希望 `.msg` 文件在资源管理器里继续沿用 Foxmail 的图标（便于用户识别成「邮件」），把那枚 `.ico` 放到项目根目录命名为 `foxmail.ico`，然后用 `build.ps1 -FoxmailIcon` 构建 —— **该图标属于腾讯，不在 MIT 授权范围内**，只建议在自己的机器或内部部署里这样用。

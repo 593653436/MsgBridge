@@ -1,4 +1,4 @@
-# MsgBridge 构建脚本
+﻿# MsgBridge 构建脚本
 # 用法：powershell -ExecutionPolicy Bypass -File build.ps1
 #       powershell -ExecutionPolicy Bypass -File build.ps1 -FoxmailIcon
 param([switch]$FoxmailIcon)

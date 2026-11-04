@@ -7,6 +7,7 @@ dist2/
 payload.zip
 *.spec
 _*.png
+_*.ico
 *.log
 *.jsonl
 foxmail.ico

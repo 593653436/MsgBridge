@@ -5,9 +5,12 @@ build2/
 dist/
 dist2/
 payload.zip
-*.spec
 _*.png
 _*.ico
 *.log
 *.jsonl
 foxmail.ico
+# 本地产物 / 打包目录，不入库
+_bugtest/
+交付_*/
+*.bak-*

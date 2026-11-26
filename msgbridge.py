@@ -19,6 +19,8 @@ import traceback
 import subprocess
 import winreg
 
+VERSION = '1.1.1'
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -106,17 +108,103 @@ def find_foxmail():
     return None
 
 
-def convert(src):
-    import msg2eml2
-    with open(src, 'rb') as f:
-        digest = hashlib.sha1(f.read()).hexdigest()
+def _sha1(path, chunk=1 << 20):
+    h = hashlib.sha1()
+    with open(path, 'rb') as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def convert(src, use_cache=True, stats=None):
+    """把 .msg 转成 eml。缓存命中时**不导入**解析库（省掉约 0.3 秒导入）。"""
+    t0 = time.time()
+    digest = _sha1(src)
+    t_hash = time.time()
     dst = os.path.join(CACHE, digest + '.eml')
-    if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+    if use_cache and os.path.isfile(dst) and os.path.getsize(dst) > 0:
+        if stats is not None:
+            stats['hash_ms'] = int((t_hash - t0) * 1000)
         return dst, True
+    import msg2eml2
+    t_imp = time.time()
+    if stats is not None:
+        stats['hash_ms'] = int((t_hash - t0) * 1000)
+        stats['import_ms'] = int((t_imp - t_hash) * 1000)
+    t1 = time.time()
     info = msg2eml2.build(src, outdir=CACHE)
     if info['eml'] != dst:
         os.replace(info['eml'], dst)
+    if stats is not None:
+        stats['build_ms'] = int((time.time() - t1) * 1000)
+        stats['html_src'] = info.get('html_src')
+        stats['atts'] = info.get('atts')
+        stats['inline'] = info.get('inline')
+        stats['skipped_atts'] = info.get('skipped_atts')
     return dst, False
+
+
+def _process_age_ms():
+    """进程从被创建（Explorer 拉起 exe）到现在过了多少毫秒。用于量化启动开销。"""
+    try:
+        class FILETIME(ctypes.Structure):
+            _fields_ = [('lo', ctypes.c_ulong), ('hi', ctypes.c_ulong)]
+        # ctypes 默认把句柄当 32 位 int 处理，x64 上会被截断，必须显式声明
+        _k32.GetCurrentProcess.restype = ctypes.c_void_p
+        _k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(FILETIME)] * 4
+        _k32.GetProcessTimes.restype = ctypes.c_int
+        c, e, k, u = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+        if not _k32.GetProcessTimes(_k32.GetCurrentProcess(),
+                                    ctypes.byref(c), ctypes.byref(e),
+                                    ctypes.byref(k), ctypes.byref(u)):
+            return None
+        created = (c.hi << 32) | c.lo
+        now = int(time.time() * 10_000_000) + 116444736000000000
+        return int((now - created) // 10000)
+    except Exception:
+        return None
+
+
+def selftest(src, report_path=None):
+    """只做转换、不开 Foxmail，把各阶段耗时写进 BASE\\selftest.txt。
+
+    用法：MsgBridge.exe --selftest "C:\\path\\x.msg"
+    用于在客户机/老机器上量化「双击到窗口出现」到底慢在哪。
+    """
+    stats = {}
+    t0 = time.time()
+    lines = ['MsgBridge %s selftest' % VERSION,
+             'file : %s' % src,
+             'size : %d bytes' % (os.path.getsize(src) if os.path.isfile(src) else -1),
+             'proc_age_ms (exe启动→现在): %s' % _process_age_ms()]
+    try:
+        eml, cached = convert(src, use_cache=False, stats=stats)
+        stats['cached'] = cached
+        stats['eml_bytes'] = os.path.getsize(eml)
+        # 读回一次，确认 eml 真能被邮件库解析
+        from email import policy
+        from email.parser import BytesParser
+        with open(eml, 'rb') as f:
+            m = BytesParser(policy=policy.default).parse(f)
+        stats['subject'] = str(m.get('Subject') or '')[:60]
+        stats['parts'] = len(list(m.walk()))
+        stats['total_ms'] = int((time.time() - t0) * 1000)
+    except Exception:
+        stats['total_ms'] = int((time.time() - t0) * 1000)
+        stats['error'] = traceback.format_exc()[-1200:]
+    lines.append(json.dumps(stats, ensure_ascii=False, indent=2))
+    text = '\n'.join(lines)
+    rep = report_path or os.path.join(BASE, 'selftest.txt')
+    try:
+        with open(rep, 'w', encoding='utf-8') as f:
+            f.write(text + '\n')
+    except Exception:
+        pass
+    log(event='selftest', **stats)
+    return text
 
 
 
@@ -222,38 +310,70 @@ def _matches(title, subject):
     return _strip_re(subject)[:16] in _strip_re(title)
 
 
-def open_in_foxmail(fox, eml, attempts=3, per_attempt=3.0):
+def open_in_foxmail(fox, eml, attempts=2, per_attempt=4.5, guard=True):
     """交给 Foxmail 并确认邮件窗口真的出现。
 
     Foxmail 在忙（刚展开附件、正在刷界面）时会吞掉命令行，所以必须按主题
     复核窗口是否出现，没出现就重发。顶到前台也连顶几次：Explorer 的 Attach
     文件夹往往晚一步抢焦点。
+
+    返回 (窗口句柄, 尝试次数, 窗口出现耗时 ms, 顶前台耗时 ms)。
     """
     subject = _eml_subject(eml)
     target = None
     tried = 0
+    detect_ms = None
+    t_call = time.time()
     for _ in range(attempts):
         tried += 1
         before = _fox_titles()
         subprocess.Popen([fox, eml], close_fds=True)
         end = time.time() + per_attempt
+        fresh = {}
+        matched = None
         while time.time() < end:
-            for h, title in _fox_titles().items():
-                if h in before:
-                    continue
-                if _matches(title, subject) or (not subject and title):
-                    target = h
+            fresh = {h: t for h, t in _fox_titles().items() if h not in before}
+            if fresh:
+                for h, t in fresh.items():
+                    if _matches(t, subject) or (not subject and t):
+                        matched = h
+                        break
+                if matched:
                     break
-            if target:
-                break
-            time.sleep(0.15)
-        if target:
+            time.sleep(0.12)
+        if matched:
+            target = matched
+            detect_ms = int((time.time() - t_call) * 1000)
+            break
+        if fresh:
+            # Foxmail 已经有新窗口了（命令确实收到），只是标题还没刷新成主题。
+            # 先多给一点时间等标题刷新，仍对不上就把最新窗口顶上去，
+            # 不再重复投递，否则会多开一封。
+            end2 = time.time() + 1.5
+            while time.time() < end2:
+                for h, t in _fox_titles().items():
+                    if h in before:
+                        continue
+                    if _matches(t, subject):
+                        matched = h
+                        break
+                if matched:
+                    break
+                time.sleep(0.12)
+            target = matched or list(fresh)[-1]
+            detect_ms = int((time.time() - t_call) * 1000)
             break
         time.sleep(0.5)
 
+    guard_ms = 0
     if target:
-        _focus_guard(target)
-    return target, tried
+        if guard:
+            t_guard = time.time()
+            _focus_guard(target)
+            guard_ms = int((time.time() - t_guard) * 1000)
+        else:
+            _force_foreground(target)
+    return target, tried, (detect_ms if detect_ms is not None else -1), guard_ms
 
 
 def _focus_guard(target, seconds=2.5):
@@ -306,8 +426,17 @@ def _ppid_info():
 
 def main():
     t0 = time.time()
+    age = _process_age_ms()
+    if '--selftest' in sys.argv[1:]:
+        args = [a for a in sys.argv[1:] if a != '--selftest']
+        if not args:
+            log(event='selftest', error='no path')
+            return
+        selftest(args[0].strip('"'))
+        return
     _pp, _ppexe = _ppid_info()
-    log(event='start', ppid=_pp, ppexe=_ppexe, argv=sys.argv[1:3], cwd=os.getcwd())
+    log(event='start', version=VERSION, ppid=_pp, ppexe=_ppexe, proc_age_ms=age,
+        argv=sys.argv[1:3], cwd=os.getcwd())
     if len(sys.argv) < 2:
         say('MsgBridge 需要接收一个 .msg 文件路径。\n\n请通过双击 .msg 文件使用。')
         log(event='noarg')
@@ -329,8 +458,9 @@ def main():
             log(**rec, result='no_foxmail')
             return
 
+        stats = {}
         try:
-            eml, cached = convert(src)
+            eml, cached = convert(src, stats=stats)
             ledger_mark(src)
         except Exception as e:
             msg = str(e)
@@ -344,10 +474,15 @@ def main():
             return
 
         rec.update(eml=eml, cached=cached, size=os.path.getsize(eml),
-                   convert_ms=int((time.time() - t0) * 1000))
-        hwnd, tried = open_in_foxmail(fox, eml)
+                   convert_ms=int((time.time() - t0) * 1000), **stats)
+        t_open = time.time()
+        hwnd, tried, detect_ms, guard_ms = open_in_foxmail(fox, eml)
         rec['fronted'] = bool(hwnd)
         rec['attempts'] = tried
+        rec['detect_ms'] = detect_ms       # 双击到 Foxmail 窗口出现
+        rec['guard_ms'] = guard_ms         # 之后顶前台耗时（用户看不见）
+        rec['open_ms'] = int((time.time() - t_open) * 1000)
+        rec['proc_age_ms'] = age
         log(**rec, result='ok', total_ms=int((time.time() - t0) * 1000))
     except Exception:
         log(**rec, result='crash', tb=traceback.format_exc()[-1500:])

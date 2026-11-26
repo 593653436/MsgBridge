@@ -213,11 +213,11 @@ def handle(path):
     if not fox:
         log(event='no_foxmail', path=path)
         return
-    hwnd, tried = MB.open_in_foxmail(fox, eml)
+    hwnd, tried, detect_ms, guard_ms = MB.open_in_foxmail(fox, eml)
     closed = -1   # 由后台线程负责，这里不再串行等待
     log(event='open', path=path, eml=os.path.basename(eml), cached=cached,
         attempts=tried, fronted=bool(hwnd), closed_folder=closed,
-        ms=int((time.time() - t0) * 1000))
+        detect_ms=detect_ms, ms=int((time.time() - t0) * 1000))
 
 
 def main():

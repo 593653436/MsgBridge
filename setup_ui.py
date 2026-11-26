@@ -13,6 +13,9 @@ import winreg
 import tkinter as tk
 from tkinter import ttk
 
+# 与 msgbridge.VERSION 保持一致；安装界面和日志里都显示它，方便区分版本
+VERSION = '1.1.1'
+
 PROGID = 'MsgBridge.msg'
 BASE = os.path.join(os.environ['LOCALAPPDATA'], 'MsgBridge')
 APP = os.path.join(BASE, 'app')
@@ -279,7 +282,8 @@ class App(object):
 
         head = ttk.Frame(self.root, padding=(18, 16, 18, 6))
         head.pack(fill='x')
-        ttk.Label(head, text='MsgBridge', font=('Microsoft YaHei UI', 16, 'bold')).pack(anchor='w')
+        ttk.Label(head, text='MsgBridge %s' % VERSION,
+                  font=('Microsoft YaHei UI', 16, 'bold')).pack(anchor='w')
         ttk.Label(head, text='让 Foxmail 直接打开 .msg 邮件',
                   font=('Microsoft YaHei UI', 9), foreground='#666').pack(anchor='w', pady=(2, 0))
 
@@ -297,7 +301,7 @@ class App(object):
                               background='#f6f6f6', font=('Microsoft YaHei UI', 9))
         self.detail.pack(fill='both', expand=True)
         self.detail.insert('end', '安装内容：\n'
-                                  '  · 程序文件（约 130 MB，装到当前用户目录，不需要管理员）\n'
+                                  '  · 程序文件（约 35 MB，装到当前用户目录，不需要管理员）\n'
                                   '  · .msg 文件关联（图标换成 Foxmail 图标）\n'
                                   '  · 右下角托盘监听器（右键可退出）\n'
                                   '  · 开始菜单里的卸载入口\n')

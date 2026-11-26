@@ -37,7 +37,7 @@ Windows 上收到 `.msg` 附件，用 Foxmail 打开只会得到一个空邮件�
 
 ### 升级已安装的旧版本
 
-下载 Release 里的 `MsgBridge-<版本>-更新包.zip`，解压到任意位置，双击里面的 `更新到<版本>.cmd`：
+下载 Release 里的 `MsgBridge-<版本>-update.zip`，解压到任意位置，双击里面的 `更新到<版本>.cmd`：
 
 - 停掉正在运行的 MsgBridge
 - 把旧 `app` 目录改名成 `app.bak-<时间>` **保留不删**
@@ -89,7 +89,7 @@ pip install -r requirements.txt
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-产物：`dist2\MsgBridgeSetup.exe`、`MsgBridge-<版本>-更新包.zip`。
+产物：`dist2\MsgBridgeSetup.exe`、`MsgBridge-<版本>-update.zip`。
 
 拆开跑：
 

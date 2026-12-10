@@ -2,14 +2,13 @@
 """
 package.py — 生成两个交付物：
 
-1. payload.zip                 安装器内置的载荷（dist/MsgBridge + 图标）
-2. MsgBridge-<版本>-更新包.zip  给已经装过老版本的机器做原地升级
-                               （新 app/ 目录 + 更新脚本，旧目录改名保留，不删）
+1. payload.zip                 安装器内置的载荷（dist/MsgBridge + 原生转发器 + 图标）
+2. MsgBridge-<版本>-update.zip 给已经装过老版本的机器做原地升级
+                               （旧 app/ 目录改名保留，不删任何数据，并切换关联到极速原生转发器）
 
 用法：python package.py
 """
 import os
-import shutil
 import sys
 import zipfile
 
@@ -18,10 +17,10 @@ CHR_CRNL = chr(13) + chr(10)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(HERE, 'dist', 'MsgBridge')
-VERSION = '1.1.1'
+VERSION = '1.2.0'
 ICO = os.environ.get('MSGBRIDGE_ICON') or os.path.join(HERE, 'app.ico')
 PAYLOAD = os.path.join(HERE, 'payload.zip')
-UPDATE = os.path.join(HERE, 'MsgBridge-%s-更新包.zip' % VERSION)
+UPDATE = os.path.join(HERE, 'MsgBridge-%s-update.zip' % VERSION)
 
 UPDATE_CMD = r'''@echo off
 setlocal
@@ -41,11 +40,12 @@ if not exist "%BASE%" (
   exit /b 1
 )
 
-echo [1/4] 停止正在运行的 MsgBridge...
+echo [1/5] 停止正在运行的 MsgBridge...
 taskkill /F /IM MsgBridge.exe >nul 2>&1
+taskkill /F /IM MsgBridgeOpen.exe >nul 2>&1
 ping -n 2 127.0.0.1 >nul
 
-echo [2/4] 备份旧版本...
+echo [2/5] 备份旧版本...
 set "TS=manual"
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss" 2^>nul') do set "TS=%%i"
 if exist "%BASE%\app" (
@@ -59,7 +59,7 @@ if exist "%BASE%\app" (
   echo     旧版本已保留：%BASE%\app.bak-%TS%
 )
 
-echo [3/4] 释放新版本文件...
+echo [3/5] 释放新版本文件...
 xcopy "%NEWAPP%" "%BASE%\app\" /E /I /H /Y >nul
 if errorlevel 1 (
   echo.
@@ -68,7 +68,13 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo [4/4] 启动托盘...
+echo [4/5] 切换 .msg 关联到极速原生转发器...
+if exist "%BASE%\app\MsgBridgeOpen.exe" (
+  reg add "HKCU\Software\Classes\MsgBridge.msg\shell\open\command" /ve /d "\"%BASE%\app\MsgBridgeOpen.exe\" \"%%1\"" /f >nul
+  reg add "HKCU\Software\Classes\MsgBridge.msg\DefaultIcon" /ve /d "%BASE%\app\MsgBridgeOpen.exe" /f >nul
+)
+
+echo [5/5] 启动托盘与热常驻守护...
 start "" "%BASE%\app\MsgBridge.exe" --watch
 
 echo.
@@ -96,13 +102,12 @@ def build_payload():
     with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for full, rel in files:
             z.write(full, rel)
-        # 托盘按 foxmail.ico 找图标；安装器也会复制，但载荷里带一份更稳
         if os.path.isfile(ICO):
             z.write(ICO, 'app.ico')
             z.write(ICO, 'foxmail.ico')
     os.replace(tmp, PAYLOAD)
     raw = sum(os.path.getsize(f) for f, _ in files)
-    print('payload.zip: %d files, raw %.1f MB -> %.1f MB'
+    print('payload.zip: %d files, raw %.2f MB -> %.2f MB'
           % (len(files), raw / 1048576, os.path.getsize(PAYLOAD) / 1048576))
 
 
@@ -118,15 +123,19 @@ def build_update():
                    UPDATE_CMD.replace('@VER@', VERSION).replace(CHR_NL, CHR_CRNL).encode('gbk'))
         note = ('MsgBridge %s 更新包\n\n'
                 '用法：解压到任意位置，双击「更新到%s.cmd」。\n'
-                '脚本会把旧的 app 目录改名成 app.bak-<时间> 保留，不删除任何数据；'
-                '缓存、日志、注册表关联都不动。\n\n'
+                '脚本会把旧的 app 目录改名成 app.bak-<时间> 保留，不删除任何数据；\n'
+                '并自动把 .msg 文件关联切到 31KB 原生转发器 MsgBridgeOpen.exe。\n\n'
                 '本次更新：\n'
-                '1. 修复部分 .msg 报 “gbk codec can\'t decode byte 0xa1” 打不开的问题。\n'
-                '2. 转换速度提升：RTF 正文改为自研快速解析，500KB 正文从约 3 秒降到 0.1 秒级。\n'
-                '3. 安装体积从约 88MB 降到约 35MB。\n') % (VERSION, VERSION)
+                '1. 桌面双击改为 31KB 原生 Win32 转发器 + 常驻进程 WM_COPYDATA 热转发与模块预热，\n'
+                '   消除每次双击冷启 Python 与导入解析库的延迟。\n'
+                '2. Foxmail 附件监听改用 ReadDirectoryChangesW 事件驱动 + 句柄保活 + 异步非阻塞，\n'
+                '   响应延迟大幅下降且连点不卡顿。\n'
+                '3. 主解析路径改用纯 olefile + 直出 MIME 拼接，跳过冗余 RTF 解压与整封 EML 重解析，\n'
+                '   转换提速约 2 倍，打包文件数与安装体积大幅缩减。\n'
+                '4. 修复 Foxmail 占用旧缓存 .eml 时重转触发 WinError 5 的问题。\n') % (VERSION, VERSION)
         z.writestr('更新说明.txt', note.encode('utf-8-sig'))
     os.replace(tmp, UPDATE)
-    print('%s: %.1f MB' % (os.path.basename(UPDATE), os.path.getsize(UPDATE) / 1048576))
+    print('%s: %.2f MB' % (os.path.basename(UPDATE), os.path.getsize(UPDATE) / 1048576))
 
 
 if __name__ == '__main__':

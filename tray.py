@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""托盘图标 + 后台监听。
+"""托盘图标 + 后台监听 + 单实例 WM_COPYDATA IPC 守护进程。
 
 右键菜单：打开 Foxmail / 打开日志目录 / 关于 / 退出
-监听逻辑跑在后台线程；托盘消息循环在主线程。
-
-注意：ctypes 不声明 restype 时一律按 32 位 int 处理，x64 上句柄会被截断，
-表现为「点出来一个空白菜单、点不动」。所有涉及 HWND/HMENU 的函数都必须
-显式声明 argtypes/restype。
+- 主线程：托盘与隐藏窗口 MsgBridgeTrayWnd 消息循环（接收 MsgBridgeOpen.exe 的 WM_COPYDATA）。
+- 后台线程 1：预热 msgbridge / msg2eml2 / fastmsg / olefile / Foxmail 路径缓存。
+- 后台线程 2：事件驱动 watchdog（监听 Foxmail Attach 目录）。
+- 每次双击 .msg 经原生 31KB 启动器转发到这里：零冷启动、零重导入、直接继承前台权限。
 """
 import os
 import sys
+import time
 import ctypes
 import threading
 from ctypes import wintypes as w
@@ -23,6 +23,7 @@ WM_TRAY = WM_APP + 1
 WM_NULL = 0x0000
 WM_COMMAND = 0x0111
 WM_CLOSE, WM_DESTROY = 0x0010, 0x0002
+WM_COPYDATA = 0x004A
 WM_RBUTTONUP, WM_LBUTTONDBLCLK = 0x0205, 0x0203
 MF_STRING, MF_SEPARATOR = 0x0000, 0x0800
 TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x0002, 0x0100, 0x0080
@@ -32,6 +33,12 @@ IMAGE_ICON, LR_LOADFROMFILE, LR_DEFAULTSIZE = 1, 0x0010, 0x0040
 IDI_APPLICATION = 32512
 CS_HREDRAW, CS_VREDRAW = 0x2, 0x1
 WS_POPUP = 0x80000000
+ERROR_ALREADY_EXISTS = 183
+
+COPYDATA_PING = 0x4D534730       # "MSG0"
+COPYDATA_OPEN_MSG = 0x4D534731   # "MSG1"
+TRAY_WND_CLASS = 'MsgBridgeTrayWnd'
+SINGLE_INSTANCE_MUTEX = 'Local\\MsgBridgeWatcher_v1'
 
 CMD_OPEN_FOX, CMD_OPEN_LOG, CMD_ABOUT, CMD_EXIT = 1, 2, 3, 4
 
@@ -66,7 +73,13 @@ class MSG(ctypes.Structure):
                 ('lParam', w.LPARAM), ('time', w.DWORD), ('pt', w.POINT)]
 
 
-# ---- 原型声明：一个都不能省 ----
+class COPYDATASTRUCT(ctypes.Structure):
+    _fields_ = [('dwData', ctypes.c_size_t),
+                ('cbData', w.DWORD),
+                ('lpData', ctypes.c_void_p)]
+
+
+# ---- 原型声明：x64 下必须完整声明，防句柄截断 ----
 user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
 user32.RegisterClassW.restype = w.ATOM
 user32.CreateWindowExW.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
@@ -108,6 +121,10 @@ user32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
 user32.DispatchMessageW.restype = ctypes.c_ssize_t
 kernel32.GetModuleHandleW.argtypes = [w.LPCWSTR]
 kernel32.GetModuleHandleW.restype = w.HINSTANCE
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, w.BOOL, w.LPCWSTR]
+kernel32.CreateMutexW.restype = w.HANDLE
+kernel32.CloseHandle.argtypes = [w.HANDLE]
+kernel32.CloseHandle.restype = w.BOOL
 shell32.Shell_NotifyIconW.argtypes = [w.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
 shell32.Shell_NotifyIconW.restype = w.BOOL
 
@@ -119,12 +136,14 @@ def _base_dir():
 
 
 def _load_icon():
-    ico = os.path.join(_base_dir(), 'foxmail.ico')
-    if os.path.isfile(ico):
-        h = user32.LoadImageW(None, ico, IMAGE_ICON, 0, 0,
-                              LR_LOADFROMFILE | LR_DEFAULTSIZE)
-        if h:
-            return h
+    base = _base_dir()
+    for name in ('foxmail.ico', 'app.ico'):
+        ico = os.path.join(base, name)
+        if os.path.isfile(ico):
+            h = user32.LoadImageW(None, ico, IMAGE_ICON, 0, 0,
+                                  LR_LOADFROMFILE | LR_DEFAULTSIZE)
+            if h:
+                return h
     return user32.LoadIconW(None, w.LPCWSTR(IDI_APPLICATION))
 
 
@@ -139,12 +158,49 @@ def build_menu():
     return h
 
 
+def _version():
+    try:
+        import msgbridge as MB
+        return MB.VERSION
+    except Exception:
+        return '1.2.0'
+
+
+def _handle_ipc_open(path, recv_ts):
+    """在独立工作线程里处理经 WM_COPYDATA 发来的 .msg 打开请求。"""
+    try:
+        import msgbridge as MB
+        MB.open_path(path, via='ipc', recv_ts=recv_ts)
+    except Exception as e:
+        import traceback
+        try:
+            log_dir = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'MsgBridge')
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, 'tray.err'), 'a', encoding='utf-8') as f:
+                f.write('[ipc] %s: %s\n%s\n' % (path, e, traceback.format_exc()))
+        except Exception:
+            pass
+
+
+def _warmup():
+    """后台预热核心解析模块、邮件头解析器与 Foxmail 路径，消除首次双击冷导入延迟。"""
+    try:
+        import email.parser  # noqa: F401
+        import msgbridge as MB
+        MB.find_foxmail()
+        import msg2eml2  # noqa: F401
+        MB._load_cache_index()
+    except Exception:
+        pass
+
+
 class Tray(object):
-    def __init__(self):
+    def __init__(self, mutex_handle=None):
         self.hwnd = None
         self.hicon = None
         self._proc = None
         self._nid = None
+        self._mutex = mutex_handle
         self.log_dir = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'MsgBridge')
 
     def _on_command(self, cmd):
@@ -159,10 +215,10 @@ class Tray(object):
         elif cmd == CMD_ABOUT:
             user32.MessageBoxW(
                 None,
-                'MsgBridge 1.0\n\n'
+                'MsgBridge %s\n\n'
                 '双击 .msg 文件或邮件里的 .msg 附件，\n'
                 '会转成标准邮件后用 Foxmail 打开。\n\n'
-                '日志目录：%s' % self.log_dir,
+                '日志目录：%s' % (_version(), self.log_dir),
                 '关于 MsgBridge', 0x40)
         elif cmd == CMD_EXIT:
             self.quit()
@@ -185,12 +241,36 @@ class Tray(object):
         except Exception:
             pass
         try:
+            if self._mutex:
+                kernel32.CloseHandle(self._mutex)
+                self._mutex = None
+        except Exception:
+            pass
+        try:
             user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
         except Exception:
             pass
         os._exit(0)
 
     def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_COPYDATA and lparam:
+            try:
+                cds = ctypes.cast(lparam, ctypes.POINTER(COPYDATASTRUCT)).contents
+                if cds.dwData == COPYDATA_PING:
+                    return 1
+                if cds.dwData == COPYDATA_OPEN_MSG and cds.lpData and cds.cbData >= 2:
+                    path = ctypes.wstring_at(cds.lpData, cds.cbData // 2).rstrip('\x00').strip()
+                    if path:
+                        recv_ts = time.time()
+                        threading.Thread(
+                            target=_handle_ipc_open,
+                            args=(path, recv_ts),
+                            daemon=True,
+                        ).start()
+                        return 1
+            except Exception:
+                return 0
+            return 0
         if msg == WM_TRAY:
             ev = int(lparam) & 0xFFFF
             if ev == WM_RBUTTONUP:
@@ -224,12 +304,12 @@ class Tray(object):
         wc.style = CS_HREDRAW | CS_VREDRAW
         wc.lpfnWndProc = self._proc
         wc.hInstance = hinst
-        wc.lpszClassName = 'MsgBridgeTrayWnd'
+        wc.lpszClassName = TRAY_WND_CLASS
         if not user32.RegisterClassW(ctypes.byref(wc)):
             err = ctypes.get_last_error()
             if err != 1410:
                 raise OSError('RegisterClass 失败 %d' % err)
-        self.hwnd = user32.CreateWindowExW(0, 'MsgBridgeTrayWnd', 'MsgBridge',
+        self.hwnd = user32.CreateWindowExW(0, TRAY_WND_CLASS, 'MsgBridge',
                                            WS_POPUP, 0, 0, 0, 0,
                                            None, None, hinst, None)
         if not self.hwnd:
@@ -257,6 +337,12 @@ class Tray(object):
 
 
 def main():
+    # 单实例锁：重复启动 --watch 直接退出，不重复挂托盘图标
+    mutex = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
+    if mutex and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(mutex)
+        return
+
     def worker():
         try:
             import watchdog
@@ -264,16 +350,20 @@ def main():
         except Exception as e:
             import traceback
             try:
-                os.makedirs(os.path.join(os.environ['LOCALAPPDATA'], 'MsgBridge'), exist_ok=True)
-                with open(os.path.join(os.environ['LOCALAPPDATA'], 'MsgBridge', 'tray.err'),
-                          'a', encoding='utf-8') as f:
+                log_dir = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'MsgBridge')
+                os.makedirs(log_dir, exist_ok=True)
+                with open(os.path.join(log_dir, 'tray.err'), 'a', encoding='utf-8') as f:
                     f.write(str(e) + '\n' + traceback.format_exc() + '\n')
             except Exception:
                 pass
 
     os.makedirs(os.path.join(os.environ.get('LOCALAPPDATA', ''), 'MsgBridge'), exist_ok=True)
+    tray = Tray(mutex_handle=mutex).create()
+    # 先把托盘窗口创建出来，使 MsgBridgeOpen.exe 能第一时间 FindWindowW 命中，
+    # 再在后台并行预热解析器与启动 Attach 目录事件监听
+    threading.Thread(target=_warmup, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
-    Tray().create().run()
+    tray.run()
 
 
 if __name__ == '__main__':

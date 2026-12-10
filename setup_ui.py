@@ -14,12 +14,13 @@ import tkinter as tk
 from tkinter import ttk
 
 # 与 msgbridge.VERSION 保持一致；安装界面和日志里都显示它，方便区分版本
-VERSION = '1.1.1'
+VERSION = '1.2.0'
 
 PROGID = 'MsgBridge.msg'
 BASE = os.path.join(os.environ['LOCALAPPDATA'], 'MsgBridge')
 APP = os.path.join(BASE, 'app')
 EXE = os.path.join(APP, 'MsgBridge.exe')
+OPEN_EXE = os.path.join(APP, 'MsgBridgeOpen.exe')
 SETUP_COPY = os.path.join(BASE, 'MsgBridgeSetup.exe')
 SEP = '\\'
 PROG_KEY = SEP.join(['Software', 'Classes', PROGID])
@@ -77,8 +78,9 @@ def refresh_shell():
 
 
 def kill_workers():
-    subprocess.run(['taskkill', '/F', '/IM', 'MsgBridge.exe'],
-                   capture_output=True, creationflags=0x08000000)
+    for name in ('MsgBridge.exe', 'MsgBridgeOpen.exe'):
+        subprocess.run(['taskkill', '/F', '/IM', name],
+                       capture_output=True, creationflags=0x08000000)
 
 
 def shortcut_path():
@@ -138,9 +140,10 @@ def do_install(progress, status, done):
                 shutil.copy2(sys.executable, SETUP_COPY)
         except Exception:
             pass
+        launcher = OPEN_EXE if os.path.isfile(OPEN_EXE) else EXE
         set_default(winreg.HKEY_CURRENT_USER, PROG_KEY, 'Outlook 邮件文件')
-        set_default(winreg.HKEY_CURRENT_USER, CMD_KEY, '"%s" "%%1"' % EXE)
-        set_default(winreg.HKEY_CURRENT_USER, ICON_KEY, EXE)
+        set_default(winreg.HKEY_CURRENT_USER, CMD_KEY, '"%s" "%%1"' % launcher)
+        set_default(winreg.HKEY_CURRENT_USER, ICON_KEY, launcher)
         set_default(winreg.HKEY_CURRENT_USER, DOTMSG_KEY, PROGID)
         set_value(winreg.HKEY_CURRENT_USER, OWP_KEY, OUTLOOK_PROGID, b'', winreg.REG_NONE)
         set_value(winreg.HKEY_CURRENT_USER, OWP_KEY, PROGID, b'', winreg.REG_NONE)
@@ -301,9 +304,9 @@ class App(object):
                               background='#f6f6f6', font=('Microsoft YaHei UI', 9))
         self.detail.pack(fill='both', expand=True)
         self.detail.insert('end', '安装内容：\n'
-                                  '  · 程序文件（约 35 MB，装到当前用户目录，不需要管理员）\n'
-                                  '  · .msg 文件关联（图标换成 Foxmail 图标）\n'
-                                  '  · 右下角托盘监听器（右键可退出）\n'
+                                  '  · 程序文件（极速原生转发器 + 精简内核，装到当前用户目录，不需要管理员）\n'
+                                  '  · .msg 文件关联（双击毫秒级热转发）\n'
+                                  '  · 右下角托盘与事件驱动监听器（右键可退出）\n'
                                   '  · 开始菜单里的卸载入口\n')
         self.detail.configure(state='disabled')
 

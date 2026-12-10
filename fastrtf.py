@@ -314,13 +314,16 @@ def _codec_for(fonts, num, default):
     return default
 
 
+_SHARED_DECODER = _Decoder()
+
+
 def extract_html(rtf, encoding=None):
     """从 `\\fromhtml1` RTF 还原 HTML。没有 htmltag 组时返回 None。"""
     if not rtf:
         return None
     fonts, deff = _parse_font_table(rtf)
     rtf = _preprocess(rtf)
-    dec = _Decoder()
+    dec = _SHARED_DECODER
     default_codec = encoding or fonts.get(deff) or _ansi_codec(rtf)
 
     out = bytearray()

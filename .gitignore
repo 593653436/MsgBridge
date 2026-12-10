@@ -14,3 +14,10 @@ foxmail.ico
 _bugtest/
 交付_*/
 *.bak-*
+MsgBridgeSetup-*.exe
+MsgBridge-*-update.zip
+MsgBridge-*-更新包.zip
+SHA256SUMS.txt
+native/*.obj
+native/*.res
+native/*.exe

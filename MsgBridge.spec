@@ -4,23 +4,26 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = []
-tmp_ret = collect_all('extract_msg')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+hiddenimports = ['olefile', 'fastmsg', 'fastrtf', 'rtf_lz', 'msg2eml2', 'msgbridge', 'tray', 'watchdog']
+
+# 仅保留极端边角 RTF 兜底用的轻量包（主路径纯 olefile + fastrtf + rtf_lz，零重依赖）
 tmp_ret = collect_all('RTFDE')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('compressed_rtf')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
-# 依赖树里被 PyInstaller 顺带收进来的重量级包：运行期一个都不 import
-# （extract_msg 只需要 olefile / RTFDE / lark / bs4 / chardet / lxml / regex）。
-# 砍掉能把安装体积从 ~88 MB 降到 ~45 MB，双击时杀软扫描的文件也少一半。
+# v1.2.0 深度瘦身：不再需要 extract_msg / lxml (6.6MB) / tzdata (604个文件!) / rich / pygments / bs4 / ssl 等
+# 注意：保留 urllib（email.utils 依赖 urllib.parse）
 EXCLUDES = [
+    'extract_msg', 'lxml', 'bs4', 'soupsieve', 'tzdata', 'tzlocal', 'ebcdic',
+    'msoffcrypto', 'red_black_tree_mod', 'charset_normalizer', 'chardet', 'imapclient',
+    'rich', 'pygments', 'markdown_it', 'colorama',
     'numpy', 'pandas', 'matplotlib', 'scipy', 'sympy',
     'PIL', 'IPython', 'jupyter', 'notebook', 'nbformat',
-    'tkinter', 'test', 'unittest', 'pydoc_data',
+    'tkinter', 'test', 'unittest', 'pydoc_data', 'doctest',
     'psutil', 'yaml', 'setuptools', 'pkg_resources', 'pip', 'wheel',
-    'win32', 'win32api', 'win32con', 'pywintypes', 'pythoncom',
+    'win32', 'win32api', 'win32con', 'win32evtlog', 'pywintypes', 'pythoncom',
+    'ssl', '_ssl', 'http', 'ftplib', 'xmlrpc', 'smtplib', 'poplib', 'imaplib',
 ]
 
 _icon = os.environ.get('MSGBRIDGE_ICON') or os.path.join(SPECPATH, 'app.ico')

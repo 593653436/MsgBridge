@@ -1,43 +1,33 @@
 # -*- coding: utf-8 -*-
 """
-msg2eml2.py — .msg → .eml（保真版）
+msg2eml2.py — .msg → .eml（极速保真版 v1.2.0）
 
-与第一版的关键差别：不再自己啃 CFB/RTF，改用 extract_msg（参考实现）。
-它能拿到：
-  · htmlBody   —— 由 RTF 里的 {\\*\\htmltag} 还原出的原始 HTML（含样式）
-  · 附件 cid   —— 每个内嵌图的 Content-ID，和 HTML 里的 cid: 引用一一对应
-  · header     —— PR_TRANSPORT_MESSAGE_HEADERS（原始 Date/From/To/Message-ID）
-
-产出结构（对齐 Outlook）：
-  mixed[ related[ alternative[plain, html], inline* ], attachment* ]
-内嵌图走 related + Content-ID，客户端才会画在正文里，而不是列成附件。
-
-两处工程改动（2026-11-26）：
-  1. 正文优先走 fastrtf 自己拆 RTF 包裹（毫秒级），extract_msg/RTFDE 只做兜底；
-  2. RTFDE 的十六进制解码补成永不抛异常 —— 之前遇到 \\'a1\\'88 这种
-     GBK 不认、只有 GB18030 才认的字节，整封邮件会直接报
-     "'gbk' codec can't decode byte 0xa1" 而打不开。
+架构升级（2026-12-10）：
+  1. 主路径改用纯 olefile（fastmsg.py）直接读取 MAPI 流与附件，不再顶层导入
+     extract_msg / RTFDE / lark / lxml 等重量级库（冷导入从 ~330 ms 降到 ~100 ms）。
+  2. 命中 PR_HTML 时直接返回，不再无条件解压整段 compressedRtf，编码优先取
+     PR_INTERNET_CPID / PR_MESSAGE_CODEPAGE。
+  3. 二进制内嵌图/附件改用 stdlib 生成严格 RFC 头 + C 级 base64.encodebytes 直接拼接，
+     绕开 email.generator 逐行扫描 base64 文本的瓶颈（大附件写入提速 5~15 倍）。
+  4. 仅当 fastmsg 遇到极少数非 \\fromhtml1 的特殊 RTF 时才懒加载 RTFDE 兜底。
+  5. build() 同时返回 decoded subject，供 msgbridge 省去整封 EML 重解析。
 """
 import os
 import re
 import sys
+import base64
 import hashlib
 import mimetypes
 import html as _html
+from email.message import Message
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.image import MIMEImage
-from email.mime.application import MIMEApplication
 from email.utils import formatdate, make_msgid
 from email.header import Header, decode_header, make_header
 
+import fastmsg
 import fastrtf
 import rtf_lz
-
-try:
-    import extract_msg
-except ImportError:
-    sys.exit('需要先安装：python -m pip install extract-msg')
 
 # 魔数 → (mime, 扩展名)。扩展名和 MAPI 声明的 MIME 都可能说谎。
 MAGIC = [
@@ -52,8 +42,18 @@ MAGIC = [
     (b'RIFF', 'image/webp', '.webp'),
 ]
 
-_DECODER = fastrtf._Decoder()
+_DECODER = fastrtf._SHARED_DECODER
 _HTML_SNIFF = (b'<html', b'<body', b'<div', b'<p ', b'<p>', b'<table', b'<span')
+_META_CHARSET_RE = re.compile(r'charset=["\']?([\w\-]+)', re.I)
+_REWRITE_CHARSET_RE = re.compile(r'(<meta[^>]+charset=)["\']?[\w\-]+', re.I)
+_CID_RE = re.compile(r'cid:([^"\'\s>\)]+)')
+_STRIP_SCRIPT_RE = re.compile(r'(?is)<(script|style).*?</\1>')
+_BR_RE = re.compile(r'(?i)<br\s*/?>')
+_ENDP_RE = re.compile(r'(?i)</p>')
+_TAG_RE = re.compile(r'(?s)<[^>]+>')
+_WS_RE = re.compile(r'[ \t\u00a0]+')
+_NL_RE = re.compile(r'\n\s*\n\s*\n+')
+_SAFE_STEM_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 
 
 def sniff(data, name=''):
@@ -101,25 +101,21 @@ def set_hdr(msg, name, val):
 
 def norm_charset(s):
     s = s.lower().replace('-', '')
-    return 'gbk' if s in ('gb2312', 'gbk', 'gb18030', 'cp936') else s
+    return 'gb18030' if s in ('gb2312', 'gbk', 'gb18030', 'cp936') else s
 
 
 def decode_html(raw, hint=None):
-    """htmlBody 是 bytes；先按声明/试解码，再统一转成 utf-8 友好的 str。
-
-    hint 是 RTF 里 \\ansicpgN 对应的代码页，用来在 HTML 自己没声明 charset
-    时优先按原邮件的编码解（繁体邮件是 big5，不能一律当 gbk）。
-    """
+    """htmlBody 是 bytes；先按声明/试解码，再统一转成 utf-8 友好的 str。"""
     if not raw:
         return None
     head = raw[:4096].decode('latin-1', 'ignore')
-    m = re.search(r'charset=["\']?([\w\-]+)', head, re.I)
+    m = _META_CHARSET_RE.search(head)
     cands = []
     if m:
         cands.append(norm_charset(m.group(1)))
     if hint:
-        cands.append(hint)
-    cands += ['utf-8', 'gbk', 'big5']
+        cands.append(norm_charset(hint))
+    cands += ['utf-8', 'gb18030', 'big5']
     seen = set()
     for cs in cands:
         if not cs or cs in seen:
@@ -134,20 +130,30 @@ def decode_html(raw, hint=None):
 
 def rewrite_charset(html):
     """正文已转成 utf-8，把内部声明的 charset 一并改掉，避免乱码。"""
-    html = re.sub(r'(<meta[^>]+charset=)["\']?[\w\-]+', r'\1utf-8', html, flags=re.I)
-    return html
+    return _REWRITE_CHARSET_RE.sub(r'\1utf-8', html)
 
 
-# ---------- 兼容处理：单个属性坏掉不该毁掉整封邮件 ----------
+def _plausible_html(raw):
+    if not raw or len(raw) < 32:
+        return False
+    head = raw[:8192].lower()
+    return any(tag in head for tag in _HTML_SNIFF)
+
+
+def _html_to_text(html_text):
+    """从 HTML 粗略还原纯文本（只作为 alternative 里的备选部分）。"""
+    t = _STRIP_SCRIPT_RE.sub(' ', html_text)
+    t = _BR_RE.sub('\n', t)
+    t = _ENDP_RE.sub('\n', t)
+    t = _TAG_RE.sub(' ', t)
+    t = _html.unescape(t)
+    t = _WS_RE.sub(' ', t)
+    t = _NL_RE.sub('\n\n', t)
+    return t.strip()
+
+
 def _patch_rtfde():
-    """让 RTFDE 的 \\'hh 解码永不抛异常。
-
-    根因：RTFDE 把连续的 \\'hh 拼成一段字节后按字体代码页严格解码。
-    现实里的邮件常出现「单独一个 0xa0（不换行空格）」或「0xa1 0x88
-    （GBK 不认、GB18030 认）」这类字节，严格解码会抛
-    UnicodeDecodeError: 'gbk' codec can't decode byte 0xa1 ...
-    整个 htmlBody 随之失败，双击就弹“转换失败”。
-    """
+    """仅在极少数需要回退 RTFDE 时懒加载并补上永不抛异常的解码器。"""
     try:
         import RTFDE.text_extraction as te
     except Exception:
@@ -166,54 +172,49 @@ def _patch_rtfde():
     te.decode_hex_char = safe
 
 
-def _safe(obj, name, default=None):
+def _rtfde_fallback(rtf_bytes):
+    """兜底：当 fastrtf 无法识别时才懒导入 RTFDE 解封装。"""
+    if not rtf_bytes:
+        return None
     try:
-        return getattr(obj, name)
-    except Exception:
-        return default
-
-
-def _plausible_html(raw):
-    if not raw or len(raw) < 32:
-        return False
-    head = raw[:8192].lower()
-    return any(tag in head for tag in _HTML_SNIFF)
-
-
-def _rtf_from_msg(msg):
-    """取解压后的正文 RTF；优先用本地快速解压（快 4 倍），失败再退回库实现。"""
-    compressed = _safe(msg, 'compressedRtf')
-    if compressed:
-        try:
-            return rtf_lz.decompress(compressed)
-        except Exception:
-            pass
-    try:
-        return msg.rtfBody
+        _patch_rtfde()
+        from RTFDE.deencapsulate import DeEncapsulator
+        dec = DeEncapsulator(rtf_bytes)
+        dec.deencapsulate()
+        return dec.html
     except Exception:
         return None
 
 
-def _html_from_msg(msg):
-    """按 保真 → 速度 的顺序取 HTML 正文。"""
-    # ① PR_HTML 流：原封不动的 HTML，最快也最准
-    try:
-        raw = msg.getStream('__substg1.0_10130102')
-    except Exception:
-        raw = None
-    rtf = _rtf_from_msg(msg)
-    hint = None
-    if rtf:
-        try:
-            hint = fastrtf._ansi_codec(rtf)
-        except Exception:
-            hint = None
+def _html_from_fastmsg(msg):
+    """按 速度 → 保真 顺序取 HTML：命中 PR_HTML 时跳过整段 RTF 解压。"""
+    hint = msg.internet_codec
 
+    # ① PR_HTML 流：原封不动的 HTML，最快最准，不再多余解压 RTF
+    raw = msg.pr_html
     if raw:
         return raw, 'pr_html', hint
 
-    # ② 自己拆 RTF 外衣（快 40~100 倍；输出与 RTFDE 逐字节一致）
+    # ② 压缩 RTF → 本地 LZFu 解压 + fastrtf 线性解封装
+    comp = msg.compressed_rtf
+    rtf = None
+    if comp:
+        try:
+            rtf = rtf_lz.decompress(comp)
+        except Exception:
+            try:
+                import compressed_rtf
+                rtf = compressed_rtf.decompress(comp)
+            except Exception:
+                rtf = None
+
     if rtf:
+        try:
+            rtf_hint = fastrtf._ansi_codec(rtf)
+            if rtf_hint:
+                hint = rtf_hint
+        except Exception:
+            pass
         try:
             html = fastrtf.extract_html(rtf)
         except Exception:
@@ -221,54 +222,37 @@ def _html_from_msg(msg):
         if _plausible_html(html):
             return html, 'fast_rtf', hint
 
-    # ③ 兜底：extract_msg 自己的实现（RTFDE，慢但覆盖边角）
-    _patch_rtfde()
-    try:
-        return msg.htmlBody, 'rtfde', hint
-    except Exception:
-        return None, 'none', hint
+        # ③ 极少数边角：懒加载 RTFDE 兜底
+        fb = _rtfde_fallback(rtf)
+        if fb:
+            return fb, 'rtfde', hint
+
+    return None, 'none', hint
 
 
-def _plain_from_msg(msg, html_text):
-    """取纯文本正文；避免为了纯文本再跑一遍慢速 RTF 解封装。"""
-    try:
-        raw = msg.getStringStream('__substg1.0_1000')
-    except Exception:
-        raw = None
-    if raw:
-        try:
-            return extract_msg.utils.inputToString(raw, 'utf-8') or ''
-        except Exception:
-            pass
-    if html_text:
-        return _html_to_text(html_text)
-    try:
-        return msg.body or ''
-    except Exception:
-        return ''
+def _bin_part_chunks(mime, disposition, filename, data, cid=None):
+    """用 stdlib 生成规范 MIME 头部 + C 级 base64 直接拼装载荷，避免逐行重扫。"""
+    hdr = Message()
+    hdr.add_header('Content-Type', mime)
+    hdr['MIME-Version'] = '1.0'
+    hdr['Content-Transfer-Encoding'] = 'base64'
+    if cid:
+        hdr.add_header('Content-ID', '<%s>' % cid)
+    hdr.add_header('Content-Disposition', disposition, filename=filename)
+    return [hdr.as_bytes().rstrip(b'\r\n'), b'\n\n', base64.encodebytes(data)]
 
 
-def _html_to_text(html_text):
-    """从 HTML 粗略还原纯文本（只作为 alternative 里的备选部分）。"""
-    t = re.sub(r'(?is)<(script|style).*?</\1>', ' ', html_text)
-    t = re.sub(r'(?i)<br\s*/?>', '\n', t)
-    t = re.sub(r'(?i)</p>', '\n', t)
-    t = re.sub(r'(?s)<[^>]+>', ' ', t)
-    t = _html.unescape(t)
-    t = re.sub(r'[ \t\u00a0]+', ' ', t)
-    t = re.sub(r'\n\s*\n\s*\n+', '\n\n', t)
-    return t.strip()
-
-
-def build(src, outdir=None, subject_override=None):
-    msg = extract_msg.openMsg(src)
-    try:
-        raw_html, html_src, hint = _html_from_msg(msg)
+def build(src, outdir=None, subject_override=None, dst_path=None):
+    with fastmsg.FastMsg(src) as msg:
+        raw_html, html_src, hint = _html_from_fastmsg(msg)
         html = decode_html(raw_html, hint) if raw_html else None
-        plain = _plain_from_msg(msg, html)
+        plain = msg.plain_body
+        if not plain and html:
+            plain = _html_to_text(html)
+        plain = plain or ''
 
-        # ---- 头 ----
-        hdr = _safe(msg, 'header')
+        # ---- 邮件头 ----
+        hdr = msg.header
 
         def pick(name, fallback):
             if hdr is not None:
@@ -280,25 +264,38 @@ def build(src, outdir=None, subject_override=None):
                     return str(v).replace('\r', ' ').replace('\n', ' ')
             return fallback
 
-        date_obj = _safe(msg, 'date')
-        subject = (subject_override or pick('Subject', _safe(msg, 'subject'))
-                   or '(无主题)')
+        subject = (subject_override or pick('Subject', None) or msg.subject or '(无主题)')
+        decoded_subject = ' '.join((dec_text(subject) or '').split())
+
         date_h = pick('Date', None)
-        if not date_h and date_obj:
-            try:
-                date_h = formatdate(date_obj.timestamp(), localtime=True)
-            except Exception:
-                date_h = None
+        if not date_h:
+            date_obj = msg.date
+            if date_obj:
+                try:
+                    date_h = formatdate(date_obj.timestamp(), localtime=True)
+                except Exception:
+                    date_h = None
 
-        outer = MIMEMultipart('mixed')
-
-        # ---- 正文：related(alternative(plain, html) + inline) ----
+        # ---- 收集内嵌图与普通附件 ----
         inline_used = set()
-        cids_in_html = set()
-        if html:
-            cids_in_html = set(re.findall(r'cid:([^"\'\s>\)]+)', html))
+        cids_in_html = set(_CID_RE.findall(html)) if html else set()
+        inline_parts = []
+        plain_atts = []
+        skipped_atts = 0
 
-        rel = MIMEMultipart('related')
+        for name, cid, data in msg.iter_attachments():
+            try:
+                mime, _ext = sniff(data, name)
+            except Exception:
+                skipped_atts += 1
+                continue
+            if cid and cid in cids_in_html:
+                inline_parts.append((name, mime, cid, data))
+                inline_used.add(cid)
+            else:
+                plain_atts.append((name, mime, data))
+
+        # ---- 组装正文 alternative(plain, html) ----
         alt = MIMEMultipart('alternative')
         if plain:
             alt.attach(MIMEText(plain, 'plain', 'utf-8'))
@@ -306,87 +303,88 @@ def build(src, outdir=None, subject_override=None):
             alt.attach(MIMEText(rewrite_charset(html), 'html', 'utf-8'))
         if not plain and not html:
             alt.attach(MIMEText('（此邮件无正文）', 'plain', 'utf-8'))
-        rel.attach(alt)
 
-        plain_atts = []
-        skipped_atts = 0
-        for att in (_safe(msg, 'attachments', None) or []):
-            try:
-                data = att.data
-                if not isinstance(data, (bytes, bytearray)):
-                    continue
-                data = bytes(data)
-                cid = (_safe(att, 'cid', '') or '').strip().strip('<>')
-                name = (_safe(att, 'longFilename') or _safe(att, 'shortFilename')
-                        or 'attachment')
-                mime, ext = sniff(data, name)
-            except Exception:
-                skipped_atts += 1
-                continue
-            if cid and cid in cids_in_html:
-                part = MIMEImage(data, _subtype=mime.split('/', 1)[1]) if mime.startswith('image/') \
-                    else MIMEApplication(data, _subtype=mime.split('/', 1)[1])
-                part.add_header('Content-ID', '<%s>' % cid)
-                part.add_header('Content-Disposition', 'inline', filename=name)
-                rel.attach(part)
-                inline_used.add(cid)
-            else:
-                plain_atts.append((name, mime, data))
+        # ---- 生成唯一边界并直接拼装 chunks（零冗余整封重扫描） ----
+        seed = hashlib.sha1(os.path.abspath(src).encode('utf-8')).hexdigest()[:16]
+        b_mixed = '===MsgBridge_mixed_%s===' % seed
+        b_rel = '===MsgBridge_rel_%s===' % seed
+        b_mixed_b = b_mixed.encode('ascii')
+        b_rel_b = b_rel.encode('ascii')
 
-        outer.attach(rel)
-        for name, mime, data in plain_atts:
-            maintype, _, subtype = mime.partition('/')
-            if maintype == 'text':
-                part = MIMEText(data.decode('utf-8', 'replace'), subtype or 'plain', 'utf-8')
-            elif maintype == 'image':
-                part = MIMEImage(data, _subtype=subtype or 'octet-stream')
-            else:
-                part = MIMEApplication(data, _subtype=subtype or 'octet-stream')
-            part.add_header('Content-Disposition', 'attachment', filename=name)
-            outer.attach(part)
-
-        # ---- 头落实 ----
-        set_hdr(outer, 'Subject', subject)
-        sender = pick('From', None) or str(_safe(msg, 'sender', '') or '')
+        top = Message()
+        top.add_header('Content-Type', 'multipart/mixed', boundary=b_mixed)
+        top['MIME-Version'] = '1.0'
+        set_hdr(top, 'Subject', subject)
+        sender = pick('From', None) or msg.sender
         if sender:
-            set_hdr(outer, 'From', sender)
+            set_hdr(top, 'From', sender)
         for fld, attr in (('To', 'to'), ('Cc', 'cc')):
-            v = pick(fld, None) or str(_safe(msg, attr, '') or '')
+            v = pick(fld, None) or getattr(msg, attr)
             if v:
-                outer[fld] = v.replace('\r', ' ').replace('\n', ' ')
+                top[fld] = v.replace('\r', ' ').replace('\n', ' ')
         if date_h:
-            outer['Date'] = date_h
-        mid = pick('Message-ID', None) or _safe(msg, 'messageId')
-        outer['Message-ID'] = mid if mid else make_msgid(domain='msgbridge.local')
+            top['Date'] = date_h
+        mid = pick('Message-ID', None) or msg.message_id
+        top['Message-ID'] = mid if mid else make_msgid(domain='msgbridge.local')
         for fld in ('Reply-To', 'In-Reply-To', 'References'):
             v = pick(fld, None)
             if v:
-                outer[fld] = v
+                top[fld] = v
 
-        outdir = outdir or os.path.join(os.path.dirname(os.path.abspath(src)), 'eml_out')
-        os.makedirs(outdir, exist_ok=True)
-        stem = re.sub(r'[\\/:*?"<>|\r\n\t]+', '_', dec_text(subject))[:60].strip() or 'message'
-        h = hashlib.sha1(os.path.abspath(src).encode('utf-8')).hexdigest()[:8]
-        dst = os.path.join(outdir, '%s_%s.eml' % (stem, h))
+        top_hdr_bytes = top.as_bytes().split(b'\n\n', 1)[0].rstrip(b'\r\n')
+        chunks = [
+            top_hdr_bytes,
+            b'\n\n--', b_mixed_b, b'\n',
+            b'Content-Type: multipart/related; boundary="', b_rel_b, b'"\nMIME-Version: 1.0\n\n',
+            b'--', b_rel_b, b'\n',
+            alt.as_bytes(),
+        ]
+
+        for name, mime, cid, data in inline_parts:
+            chunks.append(b'\n--' + b_rel_b + b'\n')
+            chunks.extend(_bin_part_chunks(mime, 'inline', name, data, cid=cid))
+
+        chunks.append(b'\n--' + b_rel_b + b'--\n')
+
+        for name, mime, data in plain_atts:
+            maintype, _, subtype = mime.partition('/')
+            chunks.append(b'\n--' + b_mixed_b + b'\n')
+            if maintype == 'text':
+                part = MIMEText(data.decode('utf-8', 'replace'), subtype or 'plain', 'utf-8')
+                part.add_header('Content-Disposition', 'attachment', filename=name)
+                chunks.append(part.as_bytes())
+            else:
+                chunks.extend(_bin_part_chunks(mime, 'attachment', name, data))
+
+        chunks.append(b'\n--' + b_mixed_b + b'--\n')
+
+        if dst_path:
+            dst = dst_path
+            os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+        else:
+            outdir = outdir or os.path.join(os.path.dirname(os.path.abspath(src)), 'eml_out')
+            os.makedirs(outdir, exist_ok=True)
+            stem = _SAFE_STEM_RE.sub('_', dec_text(subject))[:60].strip() or 'message'
+            h = seed[:8]
+            dst = os.path.join(outdir, '%s_%s.eml' % (stem, h))
+
+        total_bytes = 0
         with open(dst, 'wb') as f:
-            f.write(outer.as_bytes())
+            for c in chunks:
+                f.write(c)
+                total_bytes += len(c)
 
-        info = {
+        return {
             'eml': dst,
+            'subject': decoded_subject,
             'html': bool(html),
             'html_kb': (len(html.encode('utf-8')) // 1024) if html else 0,
             'inline': len(inline_used),
             'atts': len(plain_atts),
             'skipped_atts': skipped_atts,
             'html_src': html_src,
-            'size_kb': os.path.getsize(dst) // 1024,
+            'size_kb': total_bytes // 1024,
         }
-        return info
-    finally:
-        try:
-            msg.close()
-        except Exception:
-            pass
 
 
 if __name__ == '__main__':

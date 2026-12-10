@@ -4,32 +4,35 @@
 
 Windows 上收到 `.msg` 附件，用 Foxmail 打开只会得到一个空邮件、`.msg` 被当成附件挂上去；双击邮件里的 `.msg` 附件更是只弹出一个文件夹。MsgBridge 把这件事补上：拦截 `.msg` 的打开动作，转成标准 `.eml`，再交给 Foxmail 原生渲染。
 
-当前版本：**1.1.1**（2026-11-26）
+当前版本：**1.2.0**（2026-12-10）
 
 ## 它做了什么
 
 ```
-双击 x.msg ──► Windows 查 .msg 关联 ──► MsgBridge.exe "x.msg"
-                                          │
-                                          ├─ 转成 eml（正文/内嵌图/附件/日期全保留）
+双击 x.msg ──► Windows 查 .msg 关联 ──► MsgBridgeOpen.exe (31KB 原生转发)
+                                          │  WM_COPYDATA (~6ms, 零冷启/零导入)
+                                          ▼
+                                     MsgBridge.exe --watch（常驻预热进程）
+                                          ├─ 纯 olefile + fastrtf 直出 .eml
                                           └─ 调 Foxmail.exe "缓存/xxx.eml"
                                                 │
                                                 └─► Foxmail 原生邮件窗口
 ```
+*(后台托盘未运行时，`MsgBridgeOpen.exe` 自动回退拉起同目录 `MsgBridge.exe` 完成一次性打开。)*
 
 两种来源都覆盖：
 
 | 来源 | 说明 |
 |---|---|
 | 本地 `.msg` 文件 | 双击直接打开 |
-| **邮件里的 `.msg` 附件** | Foxmail 自己的动作是「落地到 Temp\Attach + 弹出文件夹」，无法拦截，所以由托盘里的监听器盯着那个目录，发现新文件就自动转换并调起 Foxmail |
+| **邮件里的 `.msg` 附件** | Foxmail 自己的动作是「落地到 Temp\Attach + 弹出文件夹」，托盘进程通过 `ReadDirectoryChangesW` 事件驱动监听该目录，落盘后毫秒触发、异步转换并调起 Foxmail |
 
 ## 安装
 
-从 [Releases](../../releases) 下载 `MsgBridgeSetup.exe`（约 30 MB，单文件，**无需管理员权限**）。
+从 [Releases](../../releases) 下载 `MsgBridgeSetup-1.2.0.exe`（约 20 MB，单文件，**无需管理员权限**）。
 
 1. 双击运行，点「安装」
-2. 装到 `%LOCALAPPDATA%\MsgBridge`（约 35 MB），写入用户级注册表（`HKCU`），不动系统目录
+2. 装到 `%LOCALAPPDATA%\MsgBridge`（89 个文件 / 约 20.6 MB），写入用户级注册表（`HKCU`），不动系统目录
 3. 装完托盘出现图标，右键可退出
 4. 卸载：开始菜单 → MsgBridge → 卸载 MsgBridge
 
@@ -41,22 +44,21 @@ Windows 上收到 `.msg` 附件，用 Foxmail 打开只会得到一个空邮件�
 
 - 停掉正在运行的 MsgBridge
 - 把旧 `app` 目录改名成 `app.bak-<时间>` **保留不删**
-- 释放新版本、重启托盘
-- 缓存、日志、注册表关联都不动
+- 释放新版本、自动将 `.msg` 关联切到 `MsgBridgeOpen.exe`、重启托盘
+- 缓存与日志不动
 
 想回滚就把 `app` 删掉、把 `app.bak-<时间>` 改回 `app`。也可以直接重跑安装包覆盖安装。
 
-## 实测数据
+## 实测数据（v1.2.0）
 
 | 项 | 数值 |
 |---|---|
-| 单封转换（500 KB 正文 RTF） | 约 0.06 s（1.0 版是 2.7 s） |
-| 单封转换（200 KB 正文 RTF） | 约 0.015 s（1.0 版是 0.9 s） |
-| 缓存命中 | < 0.05 s（不再加载解析库） |
-| 双击到 Foxmail 窗口出现 | 约 0.7 s（0.1 进程启动 + 0.15 导入/解析 + Foxmail 自身开窗 0.3–2.9 s） |
-| 安装体积 | 安装包约 30 MB / 装完约 35 MB（1.0 版是 46 MB / 133 MB） |
-| 常驻内存 | 约 25 MB，无窗口，只有托盘图标 |
-| 转换成功率 | 18 / 18 可解析样本全部成功（含带 12 张内嵌图 + 6 个 PDF 的件） |
+| 桌面双击（热常驻路径，未命中缓存） | 90 KB 邮件 **43 ms** / 2.5 MB 多附件 **68 ms**（v1.1.1 约 310–500 ms） |
+| 桌面双击（L1 缓存命中） | **~10 ms**（含原生启动器转发，跳过全文件哈希与解析） |
+| 附件落地监听响应 | 事件触发 **1.5 ms**，稳定后 **~70 ms** 开转（v1.1.1 约 700 ms） |
+| 独立冷启回退（后台未运行） | `import_ms` **20–25 ms**（v1.1.1 约 150 ms） |
+| 安装体积与文件数 | 安装包 **20.0 MB** / 更新包 **9.2 MB** / 装完 **89 文件 · 20.6 MB**（v1.1.1 为 824 文件 · 34.6 MB） |
+| 转换成功率 | 20 / 20 可解析样本 100% 字节一致（含 18 附件 / 12 内嵌图样本） |
 
 **剩余的大头是 Foxmail 自己创建读信窗**（实测 0.3–2.9 s，开的窗口越多越慢），这一层在 Foxmail 内部，外部改不了。
 
@@ -106,13 +108,15 @@ pyinstaller MsgBridgeSetup.spec --noconfirm --clean --distpath dist2 --workpath 
 
 | 文件 | 作用 |
 |---|---|
-| `app_entry.py` | 统一入口：带路径 → 转换并打开；`--watch` → 托盘 + 监听；`--selftest` → 只转换并记耗时 |
-| `msgbridge.py` | 转换 + 找 Foxmail + 调起 + 窗口前置 + 日志 |
-| `msg2eml2.py` | `.msg` → `.eml`，组 `multipart/related` 让内嵌图回原位；逐字段容错 |
+| `native/msgbridge_open.c` | 31 KB 纯 Win32 原生极速转发器，经 `WM_COPYDATA` 将路径与前台权交接给常驻进程 |
+| `app_entry.py` | 统一入口：带路径 → 转发或转换并打开；`--watch` → 托盘 + IPC + 监听；`--selftest` → 计时自测 |
+| `msgbridge.py` | L1/L2 缓存 + 仅读头部取主题 + 找 Foxmail + PID 快筛窗口前置 + `WinError 5` 容错 |
+| `fastmsg.py` | 纯 `olefile` 轻量 MAPI 读取器（跳过嵌套对象展开与冗余解压） |
+| `msg2eml2.py` | `.msg` → `.eml`，C 级 base64 直出 MIME 拼装；逐字段容错 |
 | `fastrtf.py` | 快速还原 RTF 包裹的 HTML（与 RTFDE 等价，快 40–100 倍） |
 | `rtf_lz.py` | MS-RTF 的 LZFu 解压（快速版，带长度/RTF 头校验） |
-| `watchdog.py` | 监听 Foxmail 的 `Temp-*\Attach`，带启动基线、速率闸、去重台账 |
-| `tray.py` | 托盘图标与右键菜单 |
+| `watchdog.py` | `ReadDirectoryChangesW` 事件驱动监听 Foxmail `Temp-*\Attach` + 进程句柄保活 + 异步处理 |
+| `tray.py` | 单实例托盘图标、右键菜单、`WM_COPYDATA` 接收与后台模块预热 |
 | `setup_ui.py` | 带进度条的安装/卸载界面 |
 | `package.py` | 打包 payload.zip 与「更新包」（旧目录改名保留，不删数据） |
 | `MsgBridge.spec` / `MsgBridgeSetup.spec` | PyInstaller 构建描述（已剔除运行期不用的 numpy/PIL 等） |
@@ -126,7 +130,7 @@ pyinstaller MsgBridgeSetup.spec --noconfirm --clean --distpath dist2 --workpath 
 
 代码以 **MIT** 发布，见 [LICENSE](LICENSE)。
 
-第三方依赖：`extract-msg`（MIT）、`olefile`（BSD-2-Clause）、`RTFDE`（LGPL-3.0）、`compressed-rtf`（MIT）、`Pillow`（MIT-CMU）。
+第三方依赖：`olefile`（BSD-2-Clause）、`RTFDE`（LGPL-3.0，仅边角兜底）、`compressed-rtf`（MIT，仅边角兜底）、`Pillow`（MIT-CMU，仅构建期图标工具）。
 
 `app.ico` 是本项目自绘的图标（深蓝圆角方块 + 白色信封 + 折角），随 MIT 一并授权，可自由修改替换。
 

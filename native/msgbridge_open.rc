@@ -1,0 +1,5 @@
+#ifndef ICON_FILE
+#define ICON_FILE "..\\app.ico"
+#endif
+
+1 ICON ICON_FILE
